@@ -1,0 +1,182 @@
+# ============================================================
+# Toronto-3D Segmenter — sample configuration
+# ============================================================
+
+# ---- paths ----
+raw_dir: pointcloud_seg/data/raw # input raw .las/.laz files
+downsampled_dir: pointcloud_seg/data/downsampled # PDAL Poisson-disk outputs
+cache_dir: pointcloud_seg/data/cache # optional disk cache for precomputed features
+output_dir: pointcloud_seg/data/outputs # model checkpoints, logs
+
+# ---- stage 1: downsampling ----
+downsample_cm: 6 # Poisson-disk radius in centimetres (→ 0.02 m spacing)
+pdal_dataformat: 7 # LAS point format id for PDAL writer
+pdal_workers: 35 # parallel PDAL processes
+
+# ---- stage 2/3: features ----
+# Toronto-3D: 8 trainable classes (raw code 0 = Unclassified is dropped as ignore).
+# Model classes 0-7 after the merge below:
+#   0 Road          1 Road marking   2 Natural   3 Building
+#   4 Utility line  5 Pole           6 Car       7 Fence
+num_classes: 8
+knn_small: 32 # k for small-scale PCA (surface normals, linearity, planarity, scattering)
+knn_large: 96 # k for large-scale PCA (structural context)
+num_features: 17 # MUST be 17 — asserted in build_feature_matrix
+ground_percentile: 1 # percentile for ground-level z estimation
+# Raw Toronto-3D classification codes -> model target (raw -> target), applied once in
+# _load_las and baked into the .npz cache. Raw 0 (Unclassified) -> -1 = the codebase's
+# existing "ignore" convention (dropped from loss/metrics; see CachedChunkDataset's
+# `labels >= 0` filter and collate_padded's -1 padding fill). Raw 1-8 are shifted down
+# to the contiguous 0-7 target space required by num_classes=8:
+#   0 Unclassified -> -1 (ignore)     5 Utility line -> 4
+#   1 Road          -> 0              6 Pole          -> 5
+#   2 Road marking  -> 1              7 Car           -> 6
+#   3 Natural       -> 2              8 Fence         -> 7
+#   4 Building      -> 3
+merge_labels:
+  '0': -1
+  '1': 0
+  '2': 1
+  '3': 2
+  '4': 3
+  '5': 4
+  '6': 5
+  '7': 6
+  '8': 7
+
+# ---- stage 4: super-chunks ----
+chunk_target_points: 45000 # target points per super-chunk column (halved to offset knn_k=32 memory)
+chunk_max_points: 50000 # hard cap per column
+overlap_fraction: 0.5 # 50% overlap between adjacent columns
+point_ceiling: 1500000 # maximum total points per tower (skip if exceeded)
+
+# class-weighted point dropout during training (false by default)
+aug_class_dropout: false
+# extra survival-probability multiplier per class (< 1 = more dropout for that class)
+dropout_class_multipliers:
+  0: 0.25   # Road — dominant (~51-61% of points per tile)
+  3: 0.5    # Building — second most dominant (~8-29% per tile)
+# fixed Z-rotation angles (degrees) for offline chunk augmentation in 02_extract_features.py
+offline_aug_rotations: [90, 180, 270]
+
+# ---- stage 5: augmentation (TRAIN only) ----
+aug_rotate_z: true # random Z-axis rotation [0, 2π)
+aug_scale_range:
+  # uniform scale factor range
+  - 0.9
+  - 1.1
+aug_jitter_sigma_m: 0.01 # Gaussian XYZ jitter in metres
+aug_colour_jitter: true # brightness/contrast/hue perturbation
+
+# ---- stage 6/7: inference merge + projection ----
+merge_method: softmax_average # how to combine overlapping chunk predictions
+project_knn: 3 # k neighbours for full-res projection
+
+# ---- model ----
+knn_k: 16 # KNN graph connectivity per EdgeConv stage
+encoder_widths:
+  # feature channel widths per encoder stage
+  - 64
+  - 128
+  - 256
+  - 512
+encoder_depths:
+  # number of EdgeConv blocks per encoder stage
+  - 2
+  - 2
+  - 2
+  - 2
+decoder_depths:
+  # number of EdgeConv blocks per decoder stage
+  - 1
+  - 1
+  - 1
+  - 1
+pool_ratio: 4 # nominal downsampling factor per pooling stage
+num_attention_heads: 4 # multi-head attention at bottleneck
+head_dropout: 0.4 # dropout in segmentation head
+se_reduction: 4 # SE block squeeze ratio
+
+# normalization (independent toggles). both on -> LayerNorm then BatchNorm;
+# one on -> just that norm; both off -> no norm. defaults below = current model.
+use_layernorm: false
+use_batchnorm: true
+
+# per-feature input standardization (BatchNorm1d over the 17 raw features) before the
+# embedding Linear. Equalizes heterogeneous input scales + recenters inputs at eval
+# (legacy input-BatchNorm analogue). Default true; set false for the old raw-input forward.
+standardize_input: true
+
+# voxel sizes (metres) for grid pooling at each encoder stage
+# at 2 cm spacing: 0.05 m ≈ ×6 reduction, 0.10 m ≈ ×25, etc.
+pool_voxel_sizes:
+  - 0.05
+  - 0.10
+  - 0.20
+  - 0.40
+
+# ---- rare-class-aware backbone (all values below = the CURRENT model) ----
+# Fix 1 — pooling aggregation: "max" (current) | "meanmax" | "attention"
+pool_type: meanmax
+# Fix 2 — decoder unpool: "nearest" (current) | "interp"
+unpool_type: nearest
+unpool_interp_k: 8        # neighbours for "interp" unpool (must be <= knn_k)
+# Fix 3B — fuse un-pooled level-0 embedding into the head (false = current model)
+head_fuse_fine: false
+
+# ---- optimizer / schedule ----
+optimizer: adamw
+lr: 0.0001
+weight_decay: 0.005
+scheduler: cosine
+warmup_epochs: 5
+max_epochs: 500
+early_stop_patience: 50
+early_stop_metric: val_miou # val_miou | train_miou | train_loss
+
+# ---- checkpoint selection ----
+# Each selector saves its own best_*.pt; early stopping still uses only early_stop_metric.
+save_checkpoints: # val-miou | val-loss | train-loss | train-miou | composite
+  - val-miou
+  - val-loss
+  - train-loss
+  - composite
+# weights for the blended "composite" checkpoint score:
+#   w_miou*val_mIoU + w_vloss*exp(-val_loss) + w_tloss*exp(-train_loss) - w_gap*max(0, train_mIoU - val_mIoU)
+composite_weights:
+  miou: 1.0
+  val_loss: 0.5
+  train_loss: 0.25
+  gap: 0.5
+tta_eval_checkpoint: val-miou # which saved checkpoint the final full-TTA eval loads
+
+# ---- batching ----
+batch_size: 32
+grad_accum_steps: 1
+num_workers: 8
+amp: true
+# drop all-background (Road) chunks with this probability each epoch (train only)
+skip_bg_chunks: true
+skip_bg_prob: 0.7
+bg_classes: [0]   # 0=Road (post-remap dominant class)
+
+# ---- loss ((weighted CE | focal) + Lovász) ----
+loss_type: ce # ce = weighted cross-entropy | focal = class-weighted focal loss
+focal_gamma: 2 # focal hard-example exponent; 0 == weighted CE (ignored when loss_type=ce)
+loss_ce_weight: 1 # weight on the classification (CE/focal) term
+loss_lovasz_weight: 1 # weight on the Lovász-softmax term
+class_weight_method: log # log | median | inverse  (matches previous arch)
+class_weight_mu: 0.15 # mu in: 1/log(1 + mu + freq)
+
+# ---- inference / TTA ----
+use_tta: true # enable test-time augmentation at inference (off by default)
+tta_rotations:
+  - 0
+  - 90
+  - 180
+  - 270
+# ---- logging ----
+mlflow_experiment: toronto3d_seg
+log_dir: sqlite:///pointcloud_seg/data/mlruns/mlflow.db
+checkpoint_dir: pointcloud_seg/data/checkpoints
+seed: 100

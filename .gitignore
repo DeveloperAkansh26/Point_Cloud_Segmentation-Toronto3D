@@ -1,0 +1,28 @@
+# ---- generated data / model artifacts ----
+pointcloud_seg/data/outputs/
+pointcloud_seg/data/raw/
+pointcloud_seg/data/downsampled/
+pointcloud_seg/data/cache/
+pointcloud_seg/data/checkpoints/
+pointcloud_seg/data/mlruns/
+*.pt
+*.pth
+*.las
+*.laz
+*.npz
+
+# ---- python caches ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# ---- local tooling / secrets ----
+.claude/settings.local.json
+.env
+*.env
+*.pem
+*.key
+
+# ---- OS cruft ----
+.DS_Store
